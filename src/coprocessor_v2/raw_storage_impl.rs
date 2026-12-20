@@ -186,8 +186,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> MvccStorage for RawStorageImpl<'_, 
             .map_err(PluginErrorShim::from)?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            let entry = item.map_err(PluginErrorShim::from)?;
-            out.push((entry.key, entry.value));
+            let (k, entry) = item.map_err(PluginErrorShim::from)?;
+            out.push((k, entry.value));
         }
         Ok(out)
     }
