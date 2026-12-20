@@ -454,6 +454,17 @@ impl CoprocessorPlugin for LoadedPlugin {
         self.plugin
             .on_raw_coprocessor_request(ranges, request, storage)
     }
+
+    fn on_mvcc_coprocessor_request(
+        &self,
+        ranges: Vec<Range<Key>>,
+        request: RawRequest,
+        raw_storage: &dyn RawStorage,
+        mvcc_storage: &dyn MvccStorage,
+    ) -> PluginResult<RawResponse> {
+        self.plugin
+            .on_mvcc_coprocessor_request(ranges, request, raw_storage, mvcc_storage)
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
