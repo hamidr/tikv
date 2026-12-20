@@ -56,3 +56,26 @@ pub trait RawStorage {
     /// of the `key_range` is exclusive.
     async fn delete_range(&self, key_range: Range<Key>) -> PluginResult<()>;
 }
+
+/// Read-only transactional MVCC storage access for coprocessor plugins.
+///
+/// Every read binds to the caller-supplied `start_ts` (never minting a TSO).
+/// Encountering an unresolved MVCC lock returns [`crate::PluginError::Locked`]
+/// carrying the protobuf-encoded `kvrpcpb::LockInfo` bytes.
+#[async_trait(?Send)]
+pub trait MvccStorage {
+    /// Retrieves the committed value of `key` visible at `start_ts`.
+    async fn mvcc_get(&self, key: Key, start_ts: u64) -> PluginResult<Option<Value>>;
+
+    /// Retrieves committed values for `keys` visible at `start_ts`.
+    async fn mvcc_batch_get(&self, keys: Vec<Key>, start_ts: u64) -> PluginResult<Vec<KvPair>>;
+
+    /// Scans up to `limit` committed key-value pairs in `[key_range.start, key_range.end)`
+    /// visible at `start_ts`.
+    async fn mvcc_scan(
+        &self,
+        key_range: Range<Key>,
+        start_ts: u64,
+        limit: usize,
+    ) -> PluginResult<Vec<KvPair>>;
+}

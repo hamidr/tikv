@@ -39,4 +39,19 @@ pub trait CoprocessorPlugin: Send + Sync {
         request: RawRequest,
         storage: &dyn RawStorage,
     ) -> PluginResult<RawResponse>;
+
+    /// Handles a request with both [`RawStorage`] and read-only [`MvccStorage`] access.
+    ///
+    /// Defaults to forwarding to [`Self::on_raw_coprocessor_request`] so existing
+    /// raw-storage plugins remain source-compatible.
+    fn on_mvcc_coprocessor_request(
+        &self,
+        ranges: Vec<Range<Key>>,
+        request: RawRequest,
+        raw_storage: &dyn RawStorage,
+        mvcc_storage: &dyn MvccStorage,
+    ) -> PluginResult<RawResponse> {
+        let _ = mvcc_storage;
+        self.on_raw_coprocessor_request(ranges, request, raw_storage)
+    }
 }

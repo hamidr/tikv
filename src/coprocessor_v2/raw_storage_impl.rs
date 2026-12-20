@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use coprocessor_plugin_api::*;
 use futures::channel::oneshot::Canceled;
 use kvproto::kvrpcpb::Context;
+use protobuf::Message;
 use tikv_util::future::paired_future_callback;
+use txn_types::{Key as TxnKey, TimeStamp};
 
 use crate::storage::{
     self, Engine, Storage,
@@ -162,6 +164,70 @@ impl<E: Engine, L: LockManager, F: KvFormat> RawStorage for RawStorageImpl<'_, E
     }
 }
 
+#[async_trait(?Send)]
+impl<E: Engine, L: LockManager, F: KvFormat> MvccStorage for RawStorageImpl<'_, E, L, F> {
+    async fn mvcc_get(&self, key: Key, start_ts: u64) -> PluginResult<Option<Value>> {
+        let ctx = self.context.clone();
+        let (val, _stats) = self
+            .storage
+            .get(ctx, TxnKey::from_raw(&key), TimeStamp::new(start_ts))
+            .await
+            .map_err(PluginErrorShim::from)?;
+        Ok(val)
+    }
+
+    async fn mvcc_batch_get(&self, keys: Vec<Key>, start_ts: u64) -> PluginResult<Vec<KvPair>> {
+        let ctx = self.context.clone();
+        let txn_keys = keys.iter().map(|k| TxnKey::from_raw(k)).collect();
+        let (items, _stats) = self
+            .storage
+            .batch_get(ctx, txn_keys, TimeStamp::new(start_ts), false)
+            .await
+            .map_err(PluginErrorShim::from)?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let entry = item.map_err(PluginErrorShim::from)?;
+            out.push((entry.key, entry.value));
+        }
+        Ok(out)
+    }
+
+    async fn mvcc_scan(
+        &self,
+        key_range: Range<Key>,
+        start_ts: u64,
+        limit: usize,
+    ) -> PluginResult<Vec<KvPair>> {
+        let ctx = self.context.clone();
+        let start_key = TxnKey::from_raw(&key_range.start);
+        let end_key = if key_range.end.is_empty() {
+            None
+        } else {
+            Some(TxnKey::from_raw(&key_range.end))
+        };
+        let items = self
+            .storage
+            .scan(
+                ctx,
+                start_key,
+                end_key,
+                limit,
+                0,
+                TimeStamp::new(start_ts),
+                false,
+                false,
+            )
+            .await
+            .map_err(PluginErrorShim::from)?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let pair = item.map_err(PluginErrorShim::from)?;
+            out.push(pair);
+        }
+        Ok(out)
+    }
+}
+
 /// Helper struct for converting between [`storage::errors::Error`] and
 /// [`coprocessor_plugin_api::PluginError`].
 struct PluginErrorShim(PluginError);
@@ -191,12 +257,22 @@ impl From<storage::errors::Error> for PluginErrorShim {
             storage::errors::ErrorInner::Kv(KvError(box KvErrorInner::Timeout(duration))) => {
                 PluginError::Timeout(duration)
             }
-            // Other errors are passed as-is inside their `Result` so we get a `&Result` when using
-            // `Any::downcast_ref`.
-            _ => PluginError::Other(
-                format!("{}", &error),
-                Box::new(storage::Result::<()>::Err(error)),
-            ),
+            // Other errors: surface MVCC LockInfo when not a RegionError, else pass through
+            // inside `storage::Result<()>` so `extract_region_error` can downcast it.
+            _ => {
+                if storage::errors::extract_region_error_from_error(&error).is_none() {
+                    let key_err = storage::errors::extract_key_error(&error);
+                    if key_err.has_locked() {
+                        if let Ok(bytes) = key_err.get_locked().write_to_bytes() {
+                            return PluginErrorShim(PluginError::Locked(bytes));
+                        }
+                    }
+                }
+                PluginError::Other(
+                    format!("{}", &error),
+                    Box::new(storage::Result::<()>::Err(error)),
+                )
+            }
         };
         PluginErrorShim(inner)
     }
@@ -365,5 +441,154 @@ mod test {
         raw_storage.delete_range(full_scan.clone()).await.unwrap();
         let r = raw_storage.scan(full_scan.clone()).await.unwrap();
         assert_eq!(r.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_mvcc_storage_api_and_lock_surfacing() {
+        use api_version::ApiV1;
+        use kvproto::kvrpcpb::LockInfo;
+        use txn_types::Mutation;
+
+        let storage = TestStorageBuilder::<_, _, ApiV1>::new(MockLockManager::new())
+            .build()
+            .unwrap();
+        let ctx = Context::default();
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                crate::storage::txn::commands::Prewrite::new(
+                    vec![
+                        Mutation::make_put(TxnKey::from_raw(b"k1"), b"v1".to_vec()),
+                        Mutation::make_put(TxnKey::from_raw(b"k2"), b"v2".to_vec()),
+                    ],
+                    b"k1".to_vec(),
+                    TimeStamp::new(10),
+                    1000,
+                    false,
+                    2,
+                    TimeStamp::zero(),
+                    TimeStamp::zero(),
+                    None,
+                    false,
+                    kvproto::kvrpcpb::AssertionLevel::Off,
+                    ctx.clone(),
+                ),
+                cb,
+            )
+            .unwrap();
+        f.await.unwrap().unwrap();
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                crate::storage::txn::commands::Commit::new(
+                    vec![TxnKey::from_raw(b"k1"), TxnKey::from_raw(b"k2")],
+                    TimeStamp::new(10),
+                    TimeStamp::new(15),
+                    ctx.clone(),
+                ),
+                cb,
+            )
+            .unwrap();
+        f.await.unwrap().unwrap();
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                crate::storage::txn::commands::Prewrite::new(
+                    vec![Mutation::make_put(TxnKey::from_raw(b"k1"), b"v1_new".to_vec())],
+                    b"k1".to_vec(),
+                    TimeStamp::new(20),
+                    1000,
+                    false,
+                    1,
+                    TimeStamp::zero(),
+                    TimeStamp::zero(),
+                    None,
+                    false,
+                    kvproto::kvrpcpb::AssertionLevel::Off,
+                    ctx.clone(),
+                ),
+                cb,
+            )
+            .unwrap();
+        f.await.unwrap().unwrap();
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                crate::storage::txn::commands::Commit::new(
+                    vec![TxnKey::from_raw(b"k1")],
+                    TimeStamp::new(20),
+                    TimeStamp::new(25),
+                    ctx.clone(),
+                ),
+                cb,
+            )
+            .unwrap();
+        f.await.unwrap().unwrap();
+
+        let mvcc = RawStorageImpl::new(ctx.clone(), &storage);
+
+        assert_eq!(mvcc.mvcc_get(b"k1".to_vec(), 16).await.unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(mvcc.mvcc_get(b"k1".to_vec(), 26).await.unwrap(), Some(b"v1_new".to_vec()));
+        assert_eq!(mvcc.mvcc_get(b"k1".to_vec(), 14).await.unwrap(), None);
+
+        let batch = mvcc
+            .mvcc_batch_get(vec![b"k1".to_vec(), b"k2".to_vec()], 16)
+            .await
+            .unwrap();
+        assert_eq!(batch, vec![(b"k1".to_vec(), b"v1".to_vec()), (b"k2".to_vec(), b"v2".to_vec())]);
+
+        let scanned = mvcc
+            .mvcc_scan(b"k0".to_vec()..b"k9".to_vec(), 26, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            scanned,
+            vec![
+                (b"k1".to_vec(), b"v1_new".to_vec()),
+                (b"k2".to_vec(), b"v2".to_vec()),
+            ]
+        );
+
+        let (cb, f) = paired_future_callback();
+        storage
+            .sched_txn_command(
+                crate::storage::txn::commands::Prewrite::new(
+                    vec![Mutation::make_put(TxnKey::from_raw(b"k2"), b"v2_locked".to_vec())],
+                    b"k2".to_vec(),
+                    TimeStamp::new(30),
+                    1000,
+                    false,
+                    1,
+                    TimeStamp::zero(),
+                    TimeStamp::zero(),
+                    None,
+                    false,
+                    kvproto::kvrpcpb::AssertionLevel::Off,
+                    ctx,
+                ),
+                cb,
+            )
+            .unwrap();
+        f.await.unwrap().unwrap();
+
+        let err = mvcc.mvcc_get(b"k2".to_vec(), 35).await.unwrap_err();
+        match err {
+            PluginError::Locked(bytes) => {
+                let lock = LockInfo::parse_from_bytes(&bytes).expect("valid protobuf LockInfo");
+                assert_eq!(lock.get_key(), b"k2");
+                assert_eq!(lock.get_lock_version(), 30);
+            }
+            other => panic!("expected PluginError::Locked, got {other:?}"),
+        }
+
+        let scan_err = mvcc
+            .mvcc_scan(b"k0".to_vec()..b"k9".to_vec(), 35, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(scan_err, PluginError::Locked(_)));
     }
 }

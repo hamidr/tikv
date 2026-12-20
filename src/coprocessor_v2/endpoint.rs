@@ -110,7 +110,12 @@ impl Endpoint {
             .map(|range| range.start_key..range.end_key)
             .collect();
 
-        let plugin_result = plugin.on_raw_coprocessor_request(ranges, req.data, &raw_storage_api);
+        let plugin_result = plugin.on_mvcc_coprocessor_request(
+            ranges,
+            req.data,
+            &raw_storage_api,
+            &raw_storage_api,
+        );
 
         plugin_result.map_err(|err| {
             if let Some(region_err) = extract_region_error(&err) {

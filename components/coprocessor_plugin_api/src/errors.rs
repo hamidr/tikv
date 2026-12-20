@@ -23,6 +23,9 @@ pub enum PluginError {
     },
     Timeout(Duration),
     Canceled,
+    /// Encountered an MVCC lock while reading at `start_ts`.
+    /// Carries the protobuf-encoded `kvrpcpb::LockInfo` bytes.
+    Locked(Vec<u8>),
 
     /// Errors that can not be handled by a coprocessor plugin but should
     /// instead be returned to the client.
@@ -41,6 +44,7 @@ impl fmt::Display for PluginError {
             }
             PluginError::Timeout(d) => write!(f, "timeout after {:?}", d),
             PluginError::Canceled => write!(f, "request canceled"),
+            PluginError::Locked(bytes) => write!(f, "mvcc lock encountered ({} bytes)", bytes.len()),
             PluginError::Other(s, _) => write!(f, "{}", s),
         }
     }
