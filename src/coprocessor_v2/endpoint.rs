@@ -6,9 +6,15 @@ use api_version::KvFormat;
 use coprocessor_plugin_api::*;
 use kvproto::kvrpcpb;
 use semver::VersionReq;
+use tikv_util::{
+    sys::SysQuota,
+    yatp_pool::{DefaultTicker, FuturePool, YatpPoolBuilder},
+};
 
 use super::{config::Config, plugin_registry::PluginRegistry, raw_storage_impl::RawStorageImpl};
 use crate::storage::{self, Engine, Storage, lock_manager::LockManager};
+
+const COPR_V2_MAX_TASKS: usize = 1024;
 
 #[allow(clippy::large_enum_variant)]
 enum CoprocessorError {
@@ -20,6 +26,7 @@ enum CoprocessorError {
 #[derive(Clone)]
 pub struct Endpoint {
     plugin_registry: Option<Arc<PluginRegistry>>,
+    pool: Option<FuturePool>,
 }
 
 impl tikv_util::AssertSend for Endpoint {}
@@ -44,7 +51,20 @@ impl Endpoint {
                     Arc::new(plugin_registry)
                 });
 
-        Self { plugin_registry }
+        let pool = plugin_registry.as_ref().map(|_| {
+            let max_threads = (SysQuota::cpu_cores_quota().ceil() as usize / 2).clamp(2, 8);
+            let core_threads = (max_threads / 2).max(2);
+            YatpPoolBuilder::new(DefaultTicker::default())
+                .name_prefix("copr-v2")
+                .thread_count(1, core_threads, max_threads)
+                .max_tasks(COPR_V2_MAX_TASKS)
+                .build_future_pool()
+        });
+
+        Self {
+            plugin_registry,
+            pool,
+        }
     }
 
     /// Handles a request to the coprocessor framework.
@@ -58,17 +78,41 @@ impl Endpoint {
         storage: &Storage<E, L, F>,
         req: kvrpcpb::RawCoprocessorRequest,
     ) -> impl Future<Output = kvrpcpb::RawCoprocessorResponse> {
-        let mut response = kvrpcpb::RawCoprocessorResponse::default();
-
-        let coprocessor_result = self.handle_request_impl(storage, req);
-
-        match coprocessor_result {
-            Ok(data) => response.set_data(data),
-            Err(CoprocessorError::RegionError(region_err)) => response.set_region_error(region_err),
-            Err(CoprocessorError::Other(o)) => response.set_error(o),
+        let endpoint = self.clone();
+        let storage = storage.clone();
+        async move {
+            let Some(pool) = endpoint.pool.clone() else {
+                let mut response = kvrpcpb::RawCoprocessorResponse::default();
+                response.set_error("Coprocessor plugin is disabled!".to_owned());
+                return response;
+            };
+            let handle = pool.spawn_handle(async move {
+                let mut response = kvrpcpb::RawCoprocessorResponse::default();
+                match endpoint.handle_request_impl(&storage, req) {
+                    Ok(data) => response.set_data(data),
+                    Err(CoprocessorError::RegionError(region_err)) => {
+                        response.set_region_error(region_err)
+                    }
+                    Err(CoprocessorError::Other(o)) => response.set_error(o),
+                }
+                response
+            });
+            match handle {
+                Ok(fut) => match fut.await {
+                    Ok(resp) => resp,
+                    Err(_) => {
+                        let mut response = kvrpcpb::RawCoprocessorResponse::default();
+                        response.set_error("Coprocessor v2 worker canceled".to_owned());
+                        response
+                    }
+                },
+                Err(_) => {
+                    let mut response = kvrpcpb::RawCoprocessorResponse::default();
+                    response.set_error("Coprocessor v2 pool is full".to_owned());
+                    response
+                }
+            }
         }
-
-        std::future::ready(response)
     }
 
     #[inline]

@@ -198,7 +198,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> MvccStorage for RawStorageImpl<'_, 
         start_ts: u64,
         limit: usize,
     ) -> PluginResult<Vec<KvPair>> {
-        let ctx = self.context.clone();
+        let mut ctx = self.context.clone();
+        ctx.set_priority(kvproto::kvrpcpb::CommandPri::Low);
         let start_key = TxnKey::from_raw(&key_range.start);
         let end_key = if key_range.end.is_empty() {
             None
